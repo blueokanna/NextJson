@@ -27,6 +27,31 @@ fn decoder_skip_value_covers_all_shapes() {
 }
 
 #[test]
+fn skipped_escaped_strings_validate_keys_values_and_surrogates() {
+    let mut d = Decoder::new(br#"[{"a\"b":["\uD83D\uDE80","\\\n\t\u0000"]},"keep\nme"]"#);
+    d.begin_array().unwrap();
+    d.skip_value().unwrap();
+    assert!(d.array_entry_sep().unwrap());
+    assert_eq!(d.string().unwrap(), "keep\nme");
+    d.end_array().unwrap();
+    d.end().unwrap();
+
+    for input in [
+        &br#"{"\uDC00":0}"#[..],
+        br#"{"a":"\uD800\u0041"}"#,
+        br#""\u00zz""#,
+        br#""\q""#,
+        b"\"\\n\xff\"",
+        b"\"\\\\\x01\"",
+        b"\"end\\",
+    ] {
+        let decoded = Value::nextdecode(&mut Decoder::new(input)).unwrap_err();
+        let skipped = Decoder::new(input).skip_value().unwrap_err();
+        assert_eq!(skipped.to_string(), decoded.to_string());
+    }
+}
+
+#[test]
 fn decoder_skip_value_scalars() {
     for input in ["1", "-2.5", "true", "false", "null", r#""str""#] {
         let mut d = Decoder::new(input.as_bytes());

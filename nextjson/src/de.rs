@@ -7,8 +7,8 @@
 //!
 //! - **`Bytes`**: lazy single-token-lookahead lexing over `&[u8]`; unescaped
 //!   strings borrow the input with zero allocation;
-//! - **`Tree`**: replay of an in-memory `Vec<Token>` (used by internally /
-//!   adjacently tagged enums and `Value`-driven decoding).
+//! - **`Tree`**: replay of owned or borrowed tokens (used by map keys,
+//!   internally / adjacently tagged enums and `Value`-driven decoding).
 //!
 //! Both sources expose the exact same nextdecode primitives, so macro-generated
 //! code never needs a second set of mechanisms.
@@ -375,10 +375,10 @@ pub trait FormatDecoder<'de> {
 
     /// Read the next map key.
     ///
-    /// Returns `None` at object end. The default reads a string key and
-    /// parses it into `K` (trying the raw content first, then as a quoted
-    /// string), which is the JSON shape. Binary codecs override this to read
-    /// the key as a plain value, supporting non-string keys such as
+    /// Returns `None` at object end. The default preserves literal string keys,
+    /// including any quotes. If `K` accepts both text and a non-string JSON
+    /// value with the same spelling, the non-string value takes precedence.
+    /// Binary codecs can read the key as a plain value, supporting keys such as
     /// `BTreeMap<u8, V>` without string round-tripping.
     fn map_key<K: for<'a> NsonDeserialize<'a>>(&mut self) -> Result<Option<K>, Self::Error> {
         match self.object_key()? {
@@ -520,7 +520,7 @@ struct BytesReader<'de> {
 }
 
 struct TreeReader<'de> {
-    tokens: Vec<Token<'de>>,
+    tokens: Cow<'de, [Token<'de>]>,
     pos: usize,
     lookahead: Option<Token<'de>>,
 }
@@ -611,7 +611,7 @@ impl<'de> BytesReader<'de> {
             return Err(self.err_at(ErrorKind::Eof, pos));
         }
         match self.input[pos] {
-            b'"' => self.lex_string_str(scratch),
+            b'"' => self.lex_string_str::<false>(scratch),
             _ => {
                 let token = self.next_token(scratch)?;
                 Err(self.invalid_type("string", &token))
@@ -715,7 +715,7 @@ impl<'de> BytesReader<'de> {
                 self.pos += 1;
                 Ok(Token::EndArray)
             }
-            b'"' => Ok(Token::Str(self.lex_string_str(scratch)?)),
+            b'"' => Ok(Token::Str(self.lex_string_str::<false>(scratch)?)),
             b't' => self.lex_literal(pos, b"true", Token::Bool(true)),
             b'f' => self.lex_literal(pos, b"false", Token::Bool(false)),
             b'n' => self.lex_literal(pos, b"null", Token::Null),
@@ -772,7 +772,9 @@ impl<'de> BytesReader<'de> {
         Ok(tok)
     }
 
-    fn lex_string_str(&mut self, scratch: &mut String) -> Result<Cow<'de, str>> {
+    // Skipping must validate exactly the same bytes as decoding. Specialize
+    // only the output writes so a discarded escape never grows the scratch buffer.
+    fn lex_string_str<const SKIP: bool>(&mut self, scratch: &mut String) -> Result<Cow<'de, str>> {
         let input = self.input;
         let start = self.pos + 1;
         let tail = &input[start..];
@@ -797,7 +799,7 @@ impl<'de> BytesReader<'de> {
         }
         let end = start + relative;
         if input[end] == b'\\' {
-            let string = self.unescape(input, start, end, scratch)?;
+            let string = self.unescape::<SKIP>(input, start, end, scratch)?;
             return Ok(Cow::Owned(string));
         }
         let raw = &input[start..end];
@@ -807,7 +809,7 @@ impl<'de> BytesReader<'de> {
         Ok(Cow::Borrowed(string))
     }
 
-    fn unescape(
+    fn unescape<const SKIP: bool>(
         &mut self,
         input: &[u8],
         start: usize,
@@ -817,12 +819,18 @@ impl<'de> BytesReader<'de> {
         scratch.clear();
         let seg = core::str::from_utf8(&input[start..i])
             .map_err(|_| self.err_at(ErrorKind::InvalidUtf8, i))?;
-        scratch.push_str(seg);
+        if !SKIP {
+            scratch.push_str(seg);
+        }
         while i < input.len() {
             let b = input[i];
             if b == b'"' {
                 self.pos = i + 1;
-                return Ok(core::mem::take(scratch));
+                return Ok(if SKIP {
+                    String::new()
+                } else {
+                    core::mem::take(scratch)
+                });
             } else if b == b'\\' {
                 i += 1;
                 if i >= input.len() {
@@ -841,9 +849,10 @@ impl<'de> BytesReader<'de> {
                                     let cp = 0x10000
                                         + ((hi as u32 - 0xD800) << 10)
                                         + (lo as u32 - 0xDC00);
-                                    let c = char::from_u32(cp).expect("valid scalar value");
-                                    let mut buf = [0u8; 4];
-                                    scratch.push_str(c.encode_utf8(&mut buf));
+                                    if !SKIP {
+                                        scratch
+                                            .push(char::from_u32(cp).expect("valid scalar value"));
+                                    }
                                     i += 10;
                                 } else {
                                     return Err(self.err_at(ErrorKind::InvalidSurrogate, i));
@@ -854,14 +863,19 @@ impl<'de> BytesReader<'de> {
                         } else if (0xDC00..=0xDFFF).contains(&hi) {
                             return Err(self.err_at(ErrorKind::InvalidSurrogate, i));
                         } else {
-                            let c = char::from_u32(hi as u32).expect("valid scalar value");
-                            let mut buf = [0u8; 4];
-                            scratch.push_str(c.encode_utf8(&mut buf));
+                            if !SKIP {
+                                scratch
+                                    .push(char::from_u32(hi as u32).expect("valid scalar value"));
+                            }
                             i += 4;
                         }
                     }
                     other => match simple_escape(other) {
-                        Some(c) => scratch.push(c),
+                        Some(c) => {
+                            if !SKIP {
+                                scratch.push(c);
+                            }
+                        }
                         None => {
                             return Err(self.err_at(ErrorKind::InvalidEscape(other as char), i));
                         }
@@ -877,7 +891,9 @@ impl<'de> BytesReader<'de> {
                 }
                 let seg = core::str::from_utf8(&input[seg_start..i])
                     .map_err(|_| self.err_at(ErrorKind::InvalidUtf8, i))?;
-                scratch.push_str(seg);
+                if !SKIP {
+                    scratch.push_str(seg);
+                }
             }
         }
         Err(self.err_at(ErrorKind::Eof, input.len()))
@@ -973,7 +989,10 @@ impl<'de> BytesReader<'de> {
         Number::parse(raw, is_float).map_err(|_| self.err_at(ErrorKind::InvalidNumber, start))
     }
 
-    fn object_key(&mut self, scratch: &mut String) -> Result<Option<Cow<'de, str>>> {
+    fn object_key<const SKIP: bool>(
+        &mut self,
+        scratch: &mut String,
+    ) -> Result<Option<Cow<'de, str>>> {
         let input = self.input;
         let pos = self.skip_ws();
         if pos >= input.len() {
@@ -993,7 +1012,7 @@ impl<'de> BytesReader<'de> {
             }
         }
         self.pos = pos;
-        let key = self.lex_string_str(scratch)?;
+        let key = self.lex_string_str::<SKIP>(scratch)?;
         let p2 = self.skip_ws();
         if p2 >= input.len() {
             return Err(self.err_at(ErrorKind::Eof, p2));
@@ -1236,6 +1255,10 @@ impl<'de> Decoder<'de> {
 
     /// Create a decoder over an in-memory token stream.
     pub fn from_tokens(tokens: Vec<Token<'de>>) -> Self {
+        Self::from_token_stream(Cow::Owned(tokens))
+    }
+
+    fn from_token_stream(tokens: Cow<'de, [Token<'de>]>) -> Self {
         Decoder {
             inner: Inner::Tree(TreeReader {
                 tokens,
@@ -1338,7 +1361,7 @@ impl<'de> Decoder<'de> {
     /// Read the next object key; returns `None` on `}` (not consumed).
     pub fn object_key(&mut self) -> Result<Option<Cow<'de, str>>> {
         match &mut self.inner {
-            Inner::Bytes(r) => r.object_key(&mut self.scratch),
+            Inner::Bytes(r) => r.object_key::<false>(&mut self.scratch),
             Inner::Tree(r) => r.object_key(),
         }
     }
@@ -1513,7 +1536,13 @@ impl<'de> Decoder<'de> {
         match byte {
             b'{' => {
                 self.begin_object()?;
-                while self.object_key()?.is_some() {
+                loop {
+                    let Inner::Bytes(r) = &mut self.inner else {
+                        unreachable!()
+                    };
+                    if r.object_key::<true>(&mut self.scratch)?.is_none() {
+                        break;
+                    }
                     self.skip_value()?;
                     if !self.object_entry_sep()? {
                         break;
@@ -1532,7 +1561,10 @@ impl<'de> Decoder<'de> {
                 self.end_array()?;
             }
             b'"' => {
-                self.string()?;
+                let Inner::Bytes(r) = &mut self.inner else {
+                    unreachable!()
+                };
+                r.lex_string_str::<true>(&mut self.scratch)?;
             }
             b't' | b'f' | b'n' => {
                 self.next_token()?;
@@ -1920,20 +1952,25 @@ impl<'de, K: for<'a> NsonDeserialize<'a> + Ord, V: NsonDeserialize<'de>> NsonDes
 
 /// Decode `K` from an object key string.
 ///
-/// JSON object keys are strings: numeric / boolean keys parse directly from
-/// the raw content, while string keys need quotes. Try raw first, then quoted.
+/// Preserve the precedence of `null` for options and non-string variants for
+/// untagged enums. A quoted string inside a key is already decoded text.
 pub(crate) fn nextdecode_map_key<K: for<'a> NsonDeserialize<'a>>(key: &str) -> Result<K> {
+    let decode = |mut decoder: Decoder<'_>| -> Result<K> {
+        let value = K::nextdecode(&mut decoder)?;
+        decoder.end()?;
+        Ok(value)
+    };
+    let text = || {
+        let tokens = [Token::Str(Cow::Borrowed(key))];
+        decode(Decoder::from_token_stream(Cow::Borrowed(&tokens)))
+    };
     let raw = key.as_bytes();
-    let mut d0 = Decoder::new(raw);
-    if let Ok(v) = K::nextdecode(&mut d0) {
-        if d0.end().is_ok() {
-            return Ok(v);
-        }
+    let json = || decode(Decoder::new(raw));
+    match raw.get(crate::scan::skip_whitespace(raw, 0)) {
+        Some(b'-' | b'0'..=b'9' | b't' | b'f' | b'n' | b'[' | b'{') => json().or_else(|_| text()),
+        Some(b'"') => text().or_else(|_| json()),
+        _ => text(),
     }
-    let mut d1 = Decoder::from_tokens(vec![Token::Str(Cow::Borrowed(key))]);
-    let value = K::nextdecode(&mut d1)?;
-    d1.end()?;
-    Ok(value)
 }
 
 macro_rules! impl_tuple_de {

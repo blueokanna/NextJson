@@ -2,12 +2,81 @@
 
 #![no_std]
 extern crate alloc;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use nextjson::{Map, Number, Value};
+
+#[test]
+fn typed_string_keys_preserve_literal_quotes_and_escapes() {
+    let keys = [
+        "node",
+        "\"node\"",
+        "\"\\u006eode\"",
+        " \"node\" ",
+        "true",
+        "1",
+        "null",
+        "节点",
+    ];
+    let map: BTreeMap<String, usize> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| (key.to_string(), i))
+        .collect();
+    let json = nextjson::to_string(&map).unwrap();
+    assert_eq!(
+        nextjson::from_str::<BTreeMap<String, usize>>(&json).unwrap(),
+        map
+    );
+    assert_eq!(
+        nextjson::from_reader::<_, BTreeMap<String, usize>>(json.as_bytes()).unwrap(),
+        map
+    );
+    assert_eq!(
+        nextjson::from_str::<BTreeMap<bool, u8>>(r#"{"false":7}"#).unwrap()[&false],
+        7
+    );
+}
+
+#[test]
+fn optional_string_keys_keep_none_distinct_from_quoted_null() {
+    let map = BTreeMap::from([(None, 1), (Some(String::from("\"null\"")), 2)]);
+    let json = nextjson::to_string(&map).unwrap();
+    assert_eq!(
+        nextjson::from_str::<BTreeMap<Option<String>, i32>>(&json).unwrap(),
+        map
+    );
+}
+
+#[cfg(feature = "derive")]
+#[test]
+fn untagged_keys_preserve_scalar_variants_and_literal_strings() {
+    #[derive(
+        Debug, PartialEq, Eq, PartialOrd, Ord, nextjson::NsonSerialize, nextjson::NsonDeserialize,
+    )]
+    #[njson(untagged)]
+    enum Key {
+        Number(u32),
+        Flag(bool),
+        Text(String),
+    }
+
+    let map = BTreeMap::from([
+        (Key::Number(42), 1),
+        (Key::Flag(true), 2),
+        (Key::Text(String::from("\"42\"")), 3),
+        (Key::Text(String::from("42x")), 4),
+    ]);
+    let json = nextjson::to_string(&map).unwrap();
+    assert_eq!(
+        nextjson::from_str::<BTreeMap<Key, i32>>(&json).unwrap(),
+        map
+    );
+}
 
 #[test]
 fn number_typed_accessors_and_flags() {
