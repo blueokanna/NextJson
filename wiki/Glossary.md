@@ -38,6 +38,6 @@
 | --- | --- | --- |
 | **MSRV** | Minimum Supported Rust Version。当前 CI 以 **1.78.0** 作为最低测试版本（`Cargo.lock` v4 需要 Rust ≥ 1.78），工作区所有 crate 都用 `edition = "2021"` | — |
 | **依赖审计** | CI job：验证工作区 Cargo.lock 无第三方 `source=`，保证零依赖承诺不被破坏 | [[Design Philosophy]] |
-| **覆盖率门禁** | CI `cargo llvm-cov --fail-under-lines 80`（行覆盖率 ≥ 80%） | — |
+| **覆盖率门禁** | CI 用 `cargo llvm-cov --workspace --all-features --locked --fail-under-lines 80` 检查整个工作区的行覆盖率，低于 80% 时失败。工具链版本、测试编译选项和线程栈大小见 `ci.yml` 的 `coverage` 作业。 | — |
 | **诚实子集** | 每种格式只实现其线格式能无损表达的部分，其余明确报错 | [[Format Matrix]] |
 
